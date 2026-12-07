@@ -36,6 +36,7 @@ struct MacMirrorApp {
     modifiers: ModifiersState,
     pending_control: VecDeque<Vec<u8>>,
     clipboard_sequence: u64,
+    reconnect: stream::reconnect::ReconnectPolicy,
     #[cfg(target_os = "macos")]
     clipboard: macos::clipboard::SystemClipboard,
     #[cfg(target_os = "macos")]
@@ -58,6 +59,7 @@ impl MacMirrorApp {
             modifiers: ModifiersState::empty(),
             pending_control: VecDeque::new(),
             clipboard_sequence: 0,
+            reconnect: stream::reconnect::ReconnectPolicy::default(),
             #[cfg(target_os = "macos")]
             clipboard: macos::clipboard::SystemClipboard::default(),
             #[cfg(target_os = "macos")]
@@ -252,10 +254,10 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                     let _ = proxy.send_event(event);
                 });
             }
-            AppEvent::ConnectDetected(endpoint) => self.set_status(format!(
-                "Connect service found {}:{}",
-                endpoint.ip, endpoint.port
-            )),
+            AppEvent::ConnectDetected(endpoint) => {
+                if self.streaming { return; }
+                self.set_status(format!("Device available · {}", endpoint.ip));
+            }
             AppEvent::PairingCompleted {
                 endpoint,
                 device_id,
@@ -274,6 +276,7 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                     return;
                 }
                 self.streaming = true;
+                self.reconnect.reset();
                 if let Some(window) = &self.window {
                     let (size, scale) = fit_video_window(width, height, window);
                     let _ = window.request_inner_size(size);
@@ -288,14 +291,16 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
             }
             AppEvent::StreamEnded => {
                 self.streaming = false;
+                let delay = self.reconnect.next_delay();
                 #[cfg(target_os = "macos")]
                 if let Some(layer) = &self.video_layer {
                     layer.set_visible(false);
+                    layer.flush();
                 }
                 if let Some(window) = &self.window {
                     let _ = window.request_inner_size(LogicalSize::new(560.0, 600.0));
                 }
-                self.set_status("Scan to pair".to_owned());
+                self.set_status(format!("Reconnecting · retry in {} ms", delay.as_millis()));
                 self.redraw();
             }
             AppEvent::DeviceClipboardChanged(text) => {

@@ -138,21 +138,17 @@ impl<S: Read + Write> AdbConnection<S> {
         let mut service = destination.as_bytes().to_vec();
         service.push(0);
         self.send(&AdbPacket::new(A_OPEN, id, 0, service)?)?;
-        loop {
-            let packet = self.receive()?;
-            match packet.command {
-                A_OKAY if packet.arg1 == id => {
-                    self.streams.insert(id, packet.arg0);
-                    return Ok(id);
-                }
-                A_CLSE if packet.arg1 == id => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionRefused,
-                        "ADB service rejected OPEN",
-                    ))
-                }
-                _ => return Err(invalid("unexpected packet while opening ADB stream")),
+        let packet = self.receive()?;
+        match packet.command {
+            A_OKAY if packet.arg1 == id => {
+                self.streams.insert(id, packet.arg0);
+                Ok(id)
             }
+            A_CLSE if packet.arg1 == id => Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "ADB service rejected OPEN",
+            )),
+            _ => Err(invalid("unexpected packet while opening ADB stream")),
         }
     }
 
@@ -223,8 +219,7 @@ impl<S: Read + Write> AdbConnection<S> {
             }
             match &reply[..4] {
                 b"OKAY" => Ok(()),
-                b"FAIL" => Err(io::Error::new(
-                    io::ErrorKind::Other,
+                b"FAIL" => Err(io::Error::other(
                     String::from_utf8_lossy(&reply[8.min(reply.len())..]).into_owned(),
                 )),
                 _ => Err(invalid("unexpected ADB SYNC reply")),

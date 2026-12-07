@@ -109,7 +109,7 @@ impl<'a> SampleBufferPipeline<'a> {
         let payload = Box::new(access_unit.to_vec());
         let memory = payload.as_ptr() as *mut c_void;
         let refcon = Box::into_raw(payload).cast::<c_void>();
-        let mut custom_source = CMBlockBufferCustomBlockSource {
+        let custom_source = CMBlockBufferCustomBlockSource {
             version: 0,
             AllocateBlock: None,
             FreeBlock: Some(free_payload),
@@ -123,7 +123,7 @@ impl<'a> SampleBufferPipeline<'a> {
                 memory,
                 access_unit.len(),
                 None,
-                &mut custom_source,
+                &custom_source,
                 0,
                 access_unit.len(),
                 kCMBlockBufferAssureMemoryNowFlag,

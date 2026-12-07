@@ -22,7 +22,7 @@ impl PcmFormat {
         if self.sample_rate == 0 || !(1..=2).contains(&self.channels) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported PCM format"));
         }
-        if bytes.len() % (usize::from(self.channels) * 2) != 0 {
+        if !bytes.len().is_multiple_of(usize::from(self.channels) * 2) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "incomplete PCM sample frame"));
         }
         Ok(())
