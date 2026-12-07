@@ -1,4 +1,5 @@
 pub mod adb;
+pub mod audio;
 pub mod discovery;
 pub mod input;
 #[cfg(target_os = "macos")]

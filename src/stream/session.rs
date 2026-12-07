@@ -13,6 +13,7 @@ pub struct SessionConfig {
     pub max_fps: u16,
     pub max_size: u16,
     pub video_bit_rate_mbps: u16,
+    pub audio: bool,
 }
 
 impl Default for SessionConfig {
@@ -21,6 +22,7 @@ impl Default for SessionConfig {
             max_fps: 120,
             max_size: 1920,
             video_bit_rate_mbps: 16,
+            audio: false,
         }
     }
 }
@@ -34,6 +36,7 @@ pub struct MirrorSession<'a, S: Read + Write> {
     shell_id: u32,
     video_id: u32,
     control_id: u32,
+    audio_id: Option<u32>,
     stopped: bool,
 }
 
@@ -59,8 +62,8 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
         let scid_hex = format!("{scid:08x}");
         let socket = format!("scrcpy_{scid_hex}");
         let command = format!(
-            "shell:CLASSPATH=/data/local/tmp/macmirror-server.jar app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid_hex} tunnel_forward=true audio=false control=true video=true max_fps={} max_size={} video_bit_rate={}M video_codec=h264 cleanup=false log_level=error >/dev/null 2>&1",
-            config.max_fps, config.max_size, config.video_bit_rate_mbps
+            "shell:CLASSPATH=/data/local/tmp/macmirror-server.jar app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid_hex} tunnel_forward=true audio={} audio_codec=raw audio_bit_rate=128K control=true video=true max_fps={} max_size={} video_bit_rate={}M video_codec=h264 cleanup=false log_level=error >/dev/null 2>&1",
+            config.audio, config.max_fps, config.max_size, config.video_bit_rate_mbps
         );
         let shell_id = match adb.open(&command) {
             Ok(id) => id,
@@ -70,24 +73,39 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
             }
         };
 
-        // scrcpy v5.0.1 expects video first, then control when audio is disabled.
+        // scrcpy opens video, optional audio, then control sockets.
         let result = (|| {
             let video_id = adb.open(&format!("localabstract:{socket}"))?;
+            let audio_id = if config.audio {
+                match adb.open(&format!("localabstract:{socket}")) {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        let _ = adb.close(video_id);
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
             let control_id = match adb.open(&format!("localabstract:{socket}")) {
                 Ok(id) => id,
                 Err(error) => {
+                    if let Some(audio_id) = audio_id {
+                        let _ = adb.close(audio_id);
+                    }
                     let _ = adb.close(video_id);
                     return Err(error);
                 }
             };
-            Ok((video_id, control_id))
+            Ok((video_id, audio_id, control_id))
         })();
         match result {
-            Ok((video_id, control_id)) => Ok(Self {
+            Ok((video_id, audio_id, control_id)) => Ok(Self {
                 adb,
                 shell_id,
                 video_id,
                 control_id,
+                audio_id,
                 stopped: false,
             }),
             Err(error) => {
@@ -106,6 +124,12 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
         self.adb.write_stream(self.control_id, packet)
     }
 
+    pub fn receive_audio_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.audio_id
+            .map(|id| self.adb.read_stream(id))
+            .transpose()
+    }
+
     /// Close all channels and remove the temporary server artifact while the
     /// authenticated ADB transport is still available.
     pub fn stop(mut self) -> io::Result<()> {
@@ -117,7 +141,7 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
             return Ok(());
         }
         let mut first_error = None;
-        for id in [self.control_id, self.video_id, self.shell_id] {
+        for id in [Some(self.control_id), self.audio_id, Some(self.video_id), Some(self.shell_id)].into_iter().flatten() {
             if let Err(error) = self.adb.close(id) {
                 first_error.get_or_insert(error);
             }
@@ -152,5 +176,6 @@ mod tests {
         assert_eq!(config.max_fps, 120);
         assert_eq!(config.max_size, 1920);
         assert_eq!(config.video_bit_rate_mbps, 16);
+        assert!(!config.audio);
     }
 }
