@@ -1,5 +1,7 @@
 pub mod adb;
 pub mod discovery;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod qr;
 pub mod stream;
 
@@ -25,6 +27,8 @@ struct MacMirrorApp {
     pairing_in_progress: bool,
     paired_device_id: Option<String>,
     proxy: EventLoopProxy<AppEvent>,
+    #[cfg(target_os = "macos")]
+    video_layer: Option<macos::video_layer::VideoLayer>,
     window: Option<Arc<Window>>,
     context: Option<Context<Arc<Window>>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -38,6 +42,8 @@ impl MacMirrorApp {
             pairing_in_progress: false,
             paired_device_id: None,
             proxy,
+            #[cfg(target_os = "macos")]
+            video_layer: None,
             window: None,
             context: None,
             surface: None,
@@ -126,6 +132,13 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
         let surface = Surface::new(&context, window.clone()).expect("create softbuffer surface");
 
         self.window = Some(window);
+        #[cfg(target_os = "macos")]
+        {
+            self.video_layer = Some(
+                macos::video_layer::VideoLayer::attach(self.window.as_ref().unwrap())
+                    .expect("attach native video layer"),
+            );
+        }
         self.context = Some(context);
         self.surface = Some(surface);
         self.redraw();
@@ -139,7 +152,14 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(PhysicalSize { .. }) | WindowEvent::RedrawRequested => {
+            WindowEvent::Resized(PhysicalSize { .. }) => {
+                #[cfg(target_os = "macos")]
+                if let Some(layer) = &self.video_layer {
+                    layer.resize_to_view();
+                }
+                self.redraw();
+            }
+            WindowEvent::RedrawRequested => {
                 self.redraw();
             }
             _ => {}
