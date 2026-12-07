@@ -2,7 +2,9 @@ use std::io;
 
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
-use objc2_av_foundation::{AVLayerVideoGravityResizeAspect, AVSampleBufferDisplayLayer};
+use objc2_av_foundation::{
+    AVLayerVideoGravityResizeAspect, AVSampleBufferDisplayLayer, AVSampleBufferVideoRenderer,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -12,6 +14,7 @@ pub type VideoSampleBuffer = objc2_core_media::CMSampleBuffer;
 pub struct VideoLayer {
     view: Retained<NSView>,
     display_layer: Retained<AVSampleBufferDisplayLayer>,
+    renderer: Retained<AVSampleBufferVideoRenderer>,
 }
 
 impl VideoLayer {
@@ -44,15 +47,22 @@ impl VideoLayer {
                 })?);
         }
         root_layer.addSublayer(&display_layer);
+        // SAFETY: the display layer is initialized and retained for this renderer's lifetime.
+        let renderer = unsafe { display_layer.sampleBufferRenderer() };
 
         Ok(Self {
             view,
             display_layer,
+            renderer,
         })
     }
 
     pub fn display_layer(&self) -> &AVSampleBufferDisplayLayer {
         &self.display_layer
+    }
+
+    pub fn renderer(&self) -> &AVSampleBufferVideoRenderer {
+        &self.renderer
     }
 
     pub fn resize_to_view(&self) {
