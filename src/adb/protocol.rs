@@ -267,6 +267,13 @@ impl<S: Read + Write> AdbConnection<S> {
                     self.buffered.push_back((packet, true));
                     continue;
                 }
+                if packet.command == A_CLSE && packet.arg1 == id {
+                    self.streams.remove(&id);
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "ADB stream closed by peer before WRTE acknowledgement",
+                    ));
+                }
                 return Err(invalid("ADB WRTE was not acknowledged"));
             }
         }
@@ -341,14 +348,12 @@ impl<S: Read + Write> AdbConnection<S> {
     pub fn sync_send(&mut self, remote_path: &str, mode: u32, data: &[u8]) -> io::Result<()> {
         let id = self.open("sync:")?;
         let result = (|| {
-            let mut send = remote_path.as_bytes().to_vec();
-            send.push(0);
-            send.extend_from_slice(&mode.to_le_bytes());
+            let send = sync_send_path(remote_path, mode);
             write_sync_record(self, id, b"SEND", &send)?;
             for chunk in data.chunks(64 * 1024) {
                 write_sync_record(self, id, b"DATA", chunk)?;
             }
-            write_sync_record(self, id, b"DONE", &0u32.to_le_bytes())?;
+            write_sync_done(self, id, 0)?;
             let reply = self.read_stream(id)?;
             if reply.len() < 4 {
                 return Err(invalid("short ADB SYNC reply"));
@@ -409,6 +414,25 @@ fn write_sync_record<S: Read + Write>(
     record.extend_from_slice(&len.to_le_bytes());
     record.extend_from_slice(data);
     connection.write_stream(id, &record)
+}
+
+fn write_sync_done<S: Read + Write>(
+    connection: &mut AdbConnection<S>,
+    id: u32,
+    mtime: u32,
+) -> io::Result<()> {
+    connection.write_stream(id, &sync_done_record(mtime))
+}
+
+fn sync_send_path(remote_path: &str, mode: u32) -> Vec<u8> {
+    format!("{remote_path},{mode}").into_bytes()
+}
+
+fn sync_done_record(mtime: u32) -> [u8; 8] {
+    let mut record = [0; 8];
+    record[..4].copy_from_slice(b"DONE");
+    record[4..].copy_from_slice(&mtime.to_le_bytes());
+    record
 }
 
 fn checksum(bytes: &[u8]) -> u32 {
@@ -475,6 +499,20 @@ mod tests {
         record.extend_from_slice(&(3u32).to_le_bytes());
         record.extend_from_slice(b"abc");
         assert_eq!(&record[..8], b"DATA\x03\0\0\0");
+    }
+
+    #[test]
+    fn sync_send_path_uses_comma_and_decimal_mode() {
+        let path = "/data/local/tmp/server.jar";
+        let mode = 0o100644;
+        let send = sync_send_path(path, mode);
+        assert_eq!(send, b"/data/local/tmp/server.jar,33188");
+        assert!(!send.contains(&0));
+    }
+
+    #[test]
+    fn sync_done_record_contains_only_mtime_after_id() {
+        assert_eq!(sync_done_record(0), *b"DONE\0\0\0\0");
     }
 
     #[test]
