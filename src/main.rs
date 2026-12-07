@@ -6,6 +6,7 @@ pub mod macos;
 pub mod qr;
 pub mod stream;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread;
 
@@ -14,8 +15,9 @@ use qr::PairingSession;
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 const BACKGROUND: u32 = 0x00ff_ffff;
@@ -29,6 +31,9 @@ struct MacMirrorApp {
     paired_device_id: Option<String>,
     proxy: EventLoopProxy<AppEvent>,
     streaming: bool,
+    keyboard: input::keyboard::KeyboardTranslator,
+    modifiers: ModifiersState,
+    pending_control: VecDeque<Vec<u8>>,
     #[cfg(target_os = "macos")]
     video_layer: Option<macos::video_layer::VideoLayer>,
     window: Option<Arc<Window>>,
@@ -45,6 +50,9 @@ impl MacMirrorApp {
             paired_device_id: None,
             proxy,
             streaming: false,
+            keyboard: input::keyboard::KeyboardTranslator::default(),
+            modifiers: ModifiersState::empty(),
+            pending_control: VecDeque::new(),
             #[cfg(target_os = "macos")]
             video_layer: None,
             window: None,
@@ -122,6 +130,16 @@ impl MacMirrorApp {
             window.request_redraw();
         }
     }
+
+    fn queue_control_packets(&mut self, packets: Vec<Vec<u8>>) {
+        const MAX_PENDING_CONTROL_PACKETS: usize = 64;
+        for packet in packets {
+            if self.pending_control.len() == MAX_PENDING_CONTROL_PACKETS {
+                self.pending_control.pop_front();
+            }
+            self.pending_control.push_back(packet);
+        }
+    }
 }
 
 impl ApplicationHandler<AppEvent> for MacMirrorApp {
@@ -168,6 +186,18 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
             }
             WindowEvent::RedrawRequested => {
                 self.redraw();
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput { event, .. } if self.streaming => {
+                let packets = self.keyboard.translate(
+                    event.physical_key,
+                    event.text.as_ref().map(|text| text.as_str()),
+                    event.state == ElementState::Pressed,
+                    self.modifiers,
+                );
+                self.queue_control_packets(packets);
             }
             _ => {}
         }
