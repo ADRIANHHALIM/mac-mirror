@@ -37,7 +37,9 @@ mod tests {
         assert_eq!(policy.next_delay(), Duration::from_secs(1));
         assert_eq!(policy.next_delay(), Duration::from_secs(2));
         assert_eq!(policy.next_delay(), Duration::from_secs(4));
-        for _ in 0..5 { assert_eq!(policy.next_delay(), Duration::from_secs(8)); }
+        for _ in 0..5 {
+            assert_eq!(policy.next_delay(), Duration::from_secs(8));
+        }
         policy.reset();
         assert_eq!(policy.attempt(), 0);
         assert_eq!(policy.next_delay(), Duration::from_millis(250));

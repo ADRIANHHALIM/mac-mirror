@@ -11,18 +11,23 @@ pub struct SystemClipboard {
 
 impl Default for SystemClipboard {
     fn default() -> Self {
-        Self { pasteboard: NSPasteboard::generalPasteboard() }
+        Self {
+            pasteboard: NSPasteboard::generalPasteboard(),
+        }
     }
 }
 
 impl SystemClipboard {
     pub fn read_text(&self) -> Option<String> {
-        let value = self.pasteboard.stringForType(unsafe { NSPasteboardTypeString })?;
+        let value = self
+            .pasteboard
+            .stringForType(unsafe { NSPasteboardTypeString })?;
         Some(value.to_string())
     }
 
     pub fn write_text(&self, text: &str) -> bool {
         let value = NSString::from_str(text);
-        self.pasteboard.setString_forType(&value, unsafe { NSPasteboardTypeString })
+        self.pasteboard
+            .setString_forType(&value, unsafe { NSPasteboardTypeString })
     }
 }

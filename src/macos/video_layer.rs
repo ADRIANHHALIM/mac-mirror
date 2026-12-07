@@ -3,8 +3,8 @@ use std::io;
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
 use objc2_av_foundation::{
-    AVLayerVideoGravityResizeAspect, AVQueuedSampleBufferRendering,
-    AVSampleBufferDisplayLayer, AVSampleBufferVideoRenderer,
+    AVLayerVideoGravityResizeAspect, AVQueuedSampleBufferRendering, AVSampleBufferDisplayLayer,
+    AVSampleBufferVideoRenderer,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
