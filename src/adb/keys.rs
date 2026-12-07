@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rand_core::OsRng;
-use rcgen::{CertificateParams, KeyPair, PKCS_RSA_SHA256};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose,
+    SerialNumber, PKCS_RSA_SHA256,
+};
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, RsaPrivateKey, RsaPublicKey};
@@ -54,21 +57,21 @@ impl LocalIdentity {
         let private_key = RsaPrivateKey::from_pkcs8_pem(&private_key_pem).map_err(other_error)?;
 
         let certificate_path = directory.join(CERTIFICATE_FILE);
-        let certificate_pem = if certificate_path.exists() {
-            let contents = fs::read_to_string(&certificate_path)?;
-            fs::set_permissions(&certificate_path, fs::Permissions::from_mode(0o600))?;
-            contents
+        let signing_key = KeyPair::from_pem_and_sign_algo(&private_key_pem, &PKCS_RSA_SHA256)
+            .map_err(other_error)?;
+        let certificate = adb_certificate_params()
+            .self_signed(&signing_key)
+            .map_err(other_error)?;
+        let certificate_pem = certificate.pem();
+        let existing_certificate = if certificate_path.exists() {
+            fs::read_to_string(&certificate_path)?
         } else {
-            let signing_key = KeyPair::from_pem_and_sign_algo(&private_key_pem, &PKCS_RSA_SHA256)
-                .map_err(other_error)?;
-            let certificate = CertificateParams::new(vec!["macmirror.local".to_owned()])
-                .map_err(other_error)?
-                .self_signed(&signing_key)
-                .map_err(other_error)?;
-            let pem = certificate.pem();
-            write_private_file(&certificate_path, pem.as_bytes())?;
-            pem
+            String::new()
         };
+        if existing_certificate != certificate_pem {
+            write_private_file(&certificate_path, certificate_pem.as_bytes())?;
+        }
+        fs::set_permissions(&certificate_path, fs::Permissions::from_mode(0o600))?;
 
         let adb_public_key = encode_adb_public_key(&RsaPublicKey::from(&private_key));
         Ok(Self {
@@ -77,6 +80,24 @@ impl LocalIdentity {
             adb_public_key,
         })
     }
+}
+
+fn adb_certificate_params() -> CertificateParams {
+    let mut distinguished_name = DistinguishedName::new();
+    distinguished_name.push(DnType::CountryName, "US");
+    distinguished_name.push(DnType::OrganizationName, "Android");
+    distinguished_name.push(DnType::CommonName, "Adb");
+
+    let mut params = CertificateParams::default();
+    params.serial_number = Some(SerialNumber::from(1u64));
+    params.distinguished_name = distinguished_name;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    params
 }
 
 fn encode_adb_public_key(public_key: &RsaPublicKey) -> String {
