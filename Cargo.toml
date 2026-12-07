@@ -3,6 +3,10 @@ name = "mac-mirror"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "MacMirror"
+path = "src/main.rs"
+
 [dependencies]
 winit = "0.30"
 softbuffer = "0.4"
