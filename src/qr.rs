@@ -10,9 +10,10 @@ pub struct PairingSession {
 
 impl PairingSession {
     pub fn generate() -> Self {
-        let suffix = random_hex(4);
-        let service_name = format!("MacMirror-{suffix}");
-        let password = random_digits(6);
+        // Android recognizes QR-code ADB pairing only for Studio-style
+        // instance names. A different prefix is treated as a Wi-Fi SSID.
+        let service_name = format!("studio-{}", random_token(10));
+        let password = random_token(12);
         let payload = format!("WIFI:T:ADB;S:{service_name};P:{password};;");
 
         let code = QrCode::new(payload.as_bytes()).expect("failed to encode QR payload");
@@ -35,22 +36,18 @@ impl PairingSession {
     }
 }
 
-fn random_hex(bytes_len: usize) -> String {
-    let mut buf = vec![0u8; bytes_len];
-    getrandom::getrandom(&mut buf).expect("OS entropy unavailable");
-    buf.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn random_digits(len: usize) -> String {
-    let mut digits = String::with_capacity(len);
-    while digits.len() < len {
+fn random_token(len: usize) -> String {
+    const ALPHABET: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut token = String::with_capacity(len);
+    while token.len() < len {
         let mut byte = [0u8; 1];
         getrandom::getrandom(&mut byte).expect("OS entropy unavailable");
-        if byte[0] < 250 {
-            digits.push((b'0' + byte[0] % 10) as char);
+        // 248 is the largest multiple of 62 below 256, avoiding modulo bias.
+        if byte[0] < 248 {
+            token.push(ALPHABET[(byte[0] % 62) as usize] as char);
         }
     }
-    digits
+    token
 }
 
 #[cfg(test)]
@@ -67,10 +64,13 @@ mod tests {
                 session.service_name, session.password
             )
         );
-        assert!(session.service_name.starts_with("MacMirror-"));
-        assert_eq!(session.service_name.len(), "MacMirror-".len() + 8);
-        assert_eq!(session.password.len(), 6);
-        assert!(session.password.bytes().all(|digit| digit.is_ascii_digit()));
+        assert!(session.service_name.starts_with("studio-"));
+        assert_eq!(session.service_name.len(), "studio-".len() + 10);
+        assert_eq!(session.password.len(), 12);
+        assert!(session
+            .password
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric()));
     }
 
     #[test]
