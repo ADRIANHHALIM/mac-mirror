@@ -26,6 +26,11 @@ pub enum AppEvent {
         reason: String,
     },
     ConnectDetected(DeviceEndpoint),
+    FirstVideoFrame {
+        width: u32,
+        height: u32,
+    },
+    StreamEnded,
 }
 
 pub fn spawn_mdns_watchers(expected_service: String, proxy: EventLoopProxy<AppEvent>) {

@@ -27,6 +27,7 @@ struct MacMirrorApp {
     pairing_in_progress: bool,
     paired_device_id: Option<String>,
     proxy: EventLoopProxy<AppEvent>,
+    streaming: bool,
     #[cfg(target_os = "macos")]
     video_layer: Option<macos::video_layer::VideoLayer>,
     window: Option<Arc<Window>>,
@@ -42,6 +43,7 @@ impl MacMirrorApp {
             pairing_in_progress: false,
             paired_device_id: None,
             proxy,
+            streaming: false,
             #[cfg(target_os = "macos")]
             video_layer: None,
             window: None,
@@ -77,6 +79,10 @@ impl MacMirrorApp {
             return;
         };
         buffer.fill(BACKGROUND);
+        if self.streaming {
+            let _ = buffer.present();
+            return;
+        }
 
         let modules = self.session.size + QUIET_ZONE * 2;
         let scale = (size.width as usize / modules).min(size.height as usize / modules);
@@ -208,8 +214,55 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 self.pairing_in_progress = false;
                 self.set_status(format!("Pairing failed for {}: {reason}", endpoint.ip));
             }
+            AppEvent::FirstVideoFrame { width, height } => {
+                if width == 0 || height == 0 {
+                    self.set_status("Invalid video dimensions".to_owned());
+                    return;
+                }
+                self.streaming = true;
+                if let Some(window) = &self.window {
+                    let (size, scale) = fit_video_window(width, height, window);
+                    let _ = window.request_inner_size(size);
+                    self.set_status(format!("Mirroring · {width}×{height} · {scale:.2}×"));
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(layer) = &self.video_layer {
+                    layer.set_visible(true);
+                    layer.resize_to_view();
+                }
+                self.redraw();
+            }
+            AppEvent::StreamEnded => {
+                self.streaming = false;
+                #[cfg(target_os = "macos")]
+                if let Some(layer) = &self.video_layer {
+                    layer.set_visible(false);
+                }
+                if let Some(window) = &self.window {
+                    let _ = window.request_inner_size(LogicalSize::new(560.0, 600.0));
+                }
+                self.set_status("Scan to pair".to_owned());
+                self.redraw();
+            }
         }
     }
+}
+
+fn fit_video_window(width: u32, height: u32, window: &Window) -> (PhysicalSize<u32>, f32) {
+    let bounds = window
+        .current_monitor()
+        .map(|monitor| monitor.size())
+        .unwrap_or(PhysicalSize::new(1440, 900));
+    let max_width = (bounds.width as f32 * 0.90).max(1.0);
+    let max_height = (bounds.height as f32 * 0.90).max(1.0);
+    let scale = (max_width / width as f32)
+        .min(max_height / height as f32)
+        .min(1.0);
+    let size = PhysicalSize::new(
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    );
+    (size, scale)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

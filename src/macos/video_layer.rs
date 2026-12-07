@@ -73,6 +73,10 @@ impl VideoLayer {
         self.display_layer.removeFromSuperlayer();
     }
 
+    pub fn set_visible(&self, visible: bool) {
+        self.display_layer.setHidden(!visible);
+    }
+
     pub fn is_attached(&self) -> bool {
         self.display_layer.superlayer().is_some() && self.view.layer().is_some()
     }
