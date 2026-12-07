@@ -62,10 +62,7 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
         };
         let scid_hex = format!("{scid:08x}");
         let socket = format!("scrcpy_{scid_hex}");
-        let command = format!(
-            "shell:CLASSPATH=/data/local/tmp/macmirror-server.jar app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid_hex} tunnel_forward=false send_device_meta=false send_dummy_byte=false send_stream_meta=true audio={} audio_codec=raw audio_bit_rate=128K control=true video=true max_fps={} max_size={} video_bit_rate={}M video_codec=h264 cleanup=false log_level=error >/dev/null 2>&1",
-            config.audio, config.max_fps, config.max_size, config.video_bit_rate_mbps
-        );
+        let command = server_command(&scid_hex, config);
         let shell_id = match adb.open(&command) {
             Ok(id) => id,
             Err(error) => {
@@ -161,6 +158,13 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
     }
 }
 
+fn server_command(scid: &str, config: SessionConfig) -> String {
+    format!(
+        "shell:CLASSPATH=/data/local/tmp/macmirror-server.jar app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid} tunnel_forward=true send_device_meta=false send_dummy_byte=false send_stream_meta=true audio={} audio_codec=raw audio_bit_rate=128K control=true video=true max_fps={} max_size={} video_bit_rate={}M video_codec=h264 cleanup=false log_level=error >/dev/null 2>&1",
+        config.audio, config.max_fps, config.max_size, config.video_bit_rate_mbps
+    )
+}
+
 fn open_scrcpy_socket<S: Read + Write>(
     adb: &mut AdbConnection<S>,
     socket: &str,
@@ -238,7 +242,7 @@ fn random_scid() -> io::Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::SessionConfig;
+    use super::{server_command, SessionConfig};
 
     #[test]
     fn defaults_target_hardware_friendly_low_latency_video() {
@@ -247,5 +251,12 @@ mod tests {
         assert_eq!(config.max_size, 1920);
         assert_eq!(config.video_bit_rate_mbps, 16);
         assert!(!config.audio);
+    }
+
+    #[test]
+    fn server_uses_forward_tunnel_for_adb_localabstract_sockets() {
+        let command = server_command("01234567", SessionConfig::default());
+        assert!(command.contains("tunnel_forward=true"));
+        assert!(command.contains("scid=01234567"));
     }
 }
