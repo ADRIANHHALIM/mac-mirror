@@ -1,6 +1,7 @@
 pub mod adb;
 pub mod discovery;
 pub mod qr;
+pub mod stream;
 
 use std::sync::Arc;
 use std::thread;
