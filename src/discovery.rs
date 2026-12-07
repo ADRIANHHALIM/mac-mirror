@@ -31,6 +31,7 @@ pub enum AppEvent {
         height: u32,
     },
     StreamEnded,
+    DeviceClipboardChanged(String),
 }
 
 pub fn spawn_mdns_watchers(expected_service: String, proxy: EventLoopProxy<AppEvent>) {

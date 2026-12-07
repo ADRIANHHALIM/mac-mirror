@@ -34,6 +34,9 @@ struct MacMirrorApp {
     keyboard: input::keyboard::KeyboardTranslator,
     modifiers: ModifiersState,
     pending_control: VecDeque<Vec<u8>>,
+    clipboard_sequence: u64,
+    #[cfg(target_os = "macos")]
+    clipboard: macos::clipboard::SystemClipboard,
     #[cfg(target_os = "macos")]
     video_layer: Option<macos::video_layer::VideoLayer>,
     window: Option<Arc<Window>>,
@@ -53,6 +56,9 @@ impl MacMirrorApp {
             keyboard: input::keyboard::KeyboardTranslator::default(),
             modifiers: ModifiersState::empty(),
             pending_control: VecDeque::new(),
+            clipboard_sequence: 0,
+            #[cfg(target_os = "macos")]
+            clipboard: macos::clipboard::SystemClipboard::default(),
             #[cfg(target_os = "macos")]
             video_layer: None,
             window: None,
@@ -191,6 +197,22 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::KeyboardInput { event, .. } if self.streaming => {
+                #[cfg(target_os = "macos")]
+                if event.state == ElementState::Pressed
+                    && self.modifiers.super_key()
+                    && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)
+                {
+                    if let Some(text) = self.clipboard.read_text() {
+                        let packet = input::clipboard::encode_set_clipboard(
+                            &text,
+                            self.clipboard_sequence,
+                            true,
+                        );
+                        self.clipboard_sequence = self.clipboard_sequence.wrapping_add(1);
+                        self.queue_control_packets(vec![packet]);
+                    }
+                    return;
+                }
                 let packets = self.keyboard.translate(
                     event.physical_key,
                     event.text.as_ref().map(|text| text.as_str()),
@@ -274,6 +296,12 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 }
                 self.set_status("Scan to pair".to_owned());
                 self.redraw();
+            }
+            AppEvent::DeviceClipboardChanged(text) => {
+                #[cfg(target_os = "macos")]
+                if self.clipboard.read_text().as_deref() != Some(text.as_str()) {
+                    let _ = self.clipboard.write_text(&text);
+                }
             }
         }
     }
