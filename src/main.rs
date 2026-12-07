@@ -1,3 +1,4 @@
+pub mod adb;
 pub mod discovery;
 pub mod qr;
 
@@ -139,14 +140,12 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
-            AppEvent::PairingDetected(endpoint) => self.set_status(format!(
-                "Pairing {}:{}",
-                endpoint.ip, endpoint.port
-            )),
-            AppEvent::ConnectDetected(endpoint) => self.set_status(format!(
-                "Connecting {}:{}",
-                endpoint.ip, endpoint.port
-            )),
+            AppEvent::PairingDetected(endpoint) => {
+                self.set_status(format!("Pairing {}:{}", endpoint.ip, endpoint.port))
+            }
+            AppEvent::ConnectDetected(endpoint) => {
+                self.set_status(format!("Connecting {}:{}", endpoint.ip, endpoint.port))
+            }
         }
     }
 }
