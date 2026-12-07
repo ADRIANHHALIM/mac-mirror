@@ -56,14 +56,13 @@ watched in the background.
 
 ## Current implementation status
 
-This repository contains the QR UI, local discovery, TLS 1.3/SPAKE2 pairing
-primitives, ADB framing/SYNC code, scrcpy deployment/session helpers, video
-demux and Apple hardware-decoder components, input/clipboard packet handling,
-optional PCM audio primitives, and reconnect policy. These pieces are still a
-prototype: the running app does not yet complete the ADB TLS connect handshake
-or wire the transport/session workers into live video and input. Therefore a
-successful QR pairing currently does not guarantee a mirrored screen. The
-60–120 FPS and sub-50 ms latency goals have not been measured on a device.
+The running app now attempts the complete QR pairing, ADB TLS connection,
+temporary server deployment, video decode/display, and input path. It has been
+verified by compilation and protocol unit tests, but has not yet been exercised
+against a physical Android device in this workspace. Device compatibility,
+end-to-end mirroring, and the 60–120 FPS / sub-50 ms targets still need
+real-device validation. If the connection fails, check the pairing flow and
+local Wi-Fi troubleshooting above and share the window's status message.
 
 ## Troubleshooting
 

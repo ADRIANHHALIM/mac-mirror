@@ -1,3 +1,4 @@
+use objc2::Message;
 use std::ffi::c_void;
 use std::io;
 use std::ptr::{null_mut, NonNull};
@@ -16,16 +17,16 @@ use crate::stream::demux::{ParameterSets, VideoCodec};
 
 /// Owns the decoder format description and queues compressed access units
 /// directly to Apple's hardware-backed sample-buffer display layer.
-pub struct SampleBufferPipeline<'a> {
-    layer: &'a VideoLayer,
+pub struct SampleBufferPipeline {
+    renderer: objc2::rc::Retained<objc2_av_foundation::AVSampleBufferVideoRenderer>,
     codec: VideoCodec,
     format: Option<CFRetained<CMFormatDescription>>,
 }
 
-impl<'a> SampleBufferPipeline<'a> {
-    pub fn new(layer: &'a VideoLayer, codec: VideoCodec) -> Self {
+impl SampleBufferPipeline {
+    pub fn new(layer: &VideoLayer, codec: VideoCodec) -> Self {
         Self {
-            layer,
+            renderer: layer.renderer().retain(),
             codec,
             format: None,
         }
@@ -172,12 +173,12 @@ impl<'a> SampleBufferPipeline<'a> {
         let sample = unsafe { CFRetained::<CMSampleBuffer>::from_raw(raw_sample) };
         set_display_immediately(&sample)?;
         // The layer retains the sample buffer when it is enqueued.
-        unsafe { self.layer.renderer().enqueueSampleBuffer(&sample) };
+        unsafe { self.renderer.enqueueSampleBuffer(&sample) };
         Ok(())
     }
 
     pub fn flush(&self) {
-        unsafe { self.layer.renderer().flush() };
+        unsafe { self.renderer.flush() };
     }
 }
 

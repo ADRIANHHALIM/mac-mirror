@@ -38,6 +38,14 @@ pub enum VideoEvent<'a> {
     },
 }
 
+pub enum OwnedVideoEvent {
+    Session(VideoSize),
+    Packet {
+        meta: VideoPacketMeta,
+        data: Vec<u8>,
+    },
+}
+
 /// Reads the scrcpy codec word once, then reuses one payload allocation for
 /// successive video packets. The returned packet borrows this reader's buffer.
 pub struct ScrcpyVideoReader<R> {
@@ -96,6 +104,20 @@ impl<R: Read> ScrcpyVideoReader<R> {
             },
             data: &self.packet,
         })
+    }
+
+    pub fn next_event_owned(&mut self) -> io::Result<OwnedVideoEvent> {
+        match self.next_event()? {
+            VideoEvent::Session(size) => Ok(OwnedVideoEvent::Session(size)),
+            VideoEvent::Packet { meta, data } => Ok(OwnedVideoEvent::Packet {
+                meta,
+                data: data.to_vec(),
+            }),
+        }
+    }
+
+    pub fn reader_mut(&mut self) -> &mut R {
+        &mut self.reader
     }
 }
 

@@ -4,7 +4,7 @@
 //! before this layer starts. This module implements the regular ADB packet
 //! protocol and the `sync:` service framing used after TLS is established.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 
 pub const A_VERSION: u32 = 0x0100_0001;
@@ -15,6 +15,8 @@ const A_OPEN: u32 = command(b"OPEN");
 const A_OKAY: u32 = command(b"OKAY");
 const A_CLSE: u32 = command(b"CLSE");
 const A_WRTE: u32 = command(b"WRTE");
+const A_STLS: u32 = command(b"STLS");
+const STLS_VERSION: u32 = 0x0100_0000;
 
 const fn command(bytes: &[u8; 4]) -> u32 {
     u32::from_le_bytes(*bytes)
@@ -96,6 +98,7 @@ pub struct AdbConnection<S> {
     next_id: u32,
     streams: HashMap<u32, u32>,
     negotiated: bool,
+    buffered: VecDeque<(AdbPacket, bool)>,
 }
 
 impl<S: Read + Write> AdbConnection<S> {
@@ -105,7 +108,84 @@ impl<S: Read + Write> AdbConnection<S> {
             next_id: 1,
             streams: HashMap::new(),
             negotiated: false,
+            buffered: VecDeque::new(),
         }
+    }
+
+    fn new_connected(io: S) -> Self {
+        Self {
+            io,
+            next_id: 1,
+            streams: HashMap::new(),
+            negotiated: true,
+            buffered: VecDeque::new(),
+        }
+    }
+
+    /// Connect directly to Android's Wireless Debugging TLS service. ADB Wi-Fi
+    /// starts with a plaintext CNXN/STLS exchange, upgrades the same socket to
+    /// mutual TLS using the paired host identity, then receives the device CNXN.
+    pub fn connect_wireless(
+        address: std::net::SocketAddr,
+        identity: &crate::adb::keys::LocalIdentity,
+    ) -> io::Result<AdbConnection<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>>
+    {
+        use rustls::pki_types::ServerName;
+        use std::io::BufReader;
+        use std::time::Duration;
+
+        let socket = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+        socket.set_read_timeout(Some(Duration::from_secs(10)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(10)))?;
+        socket.set_nodelay(true)?;
+
+        let mut host_banner = b"host::features=shell_v2,cmd,stat_v2,ls_v2\0".to_vec();
+        let cnxn = AdbPacket::new(
+            A_CNXN,
+            A_VERSION,
+            A_MAX_DATA as u32,
+            std::mem::take(&mut host_banner),
+        )?;
+        socket.try_clone()?.write_all(&cnxn.encode()?)?;
+        let mut plain = socket;
+        let start_tls = AdbPacket::read_from(&mut plain)?;
+        if start_tls.command != A_STLS
+            || start_tls.arg0 != STLS_VERSION
+            || !start_tls.payload.is_empty()
+        {
+            return Err(invalid(
+                "Android did not request the expected ADB TLS upgrade",
+            ));
+        }
+        plain.set_read_timeout(None)?;
+        plain.set_write_timeout(None)?;
+        let stls = AdbPacket::new(A_STLS, STLS_VERSION, 0, Vec::new())?;
+        plain.write_all(&stls.encode()?)?;
+        plain.flush()?;
+
+        let certs = rustls_pemfile::certs(&mut BufReader::new(identity.certificate_pem.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(protocol_error)?;
+        let key =
+            rustls_pemfile::private_key(&mut BufReader::new(identity.private_key_pem.as_bytes()))
+                .map_err(protocol_error)?
+                .ok_or_else(|| invalid("paired ADB identity has no private key"))?;
+        let config = crate::adb::pairing::pairing_tls_config(certs, key)?;
+        let server_name =
+            ServerName::try_from("macmirror.local".to_owned()).map_err(protocol_error)?;
+        let conn = rustls::ClientConnection::new(config, server_name).map_err(protocol_error)?;
+        let mut tls = rustls::StreamOwned { conn, sock: plain };
+        while tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(protocol_error)?;
+        }
+
+        let device_cnxn = AdbPacket::read_from(&mut tls)?;
+        if device_cnxn.command != A_CNXN || device_cnxn.arg0 < 0x0100_0000 {
+            return Err(invalid("Android did not complete the ADB CNXN handshake"));
+        }
+        Ok(AdbConnection::new_connected(tls))
     }
 
     pub fn handshake(&mut self) -> io::Result<()> {
@@ -138,17 +218,32 @@ impl<S: Read + Write> AdbConnection<S> {
         let mut service = destination.as_bytes().to_vec();
         service.push(0);
         self.send(&AdbPacket::new(A_OPEN, id, 0, service)?)?;
-        let packet = self.receive()?;
-        match packet.command {
-            A_OKAY if packet.arg1 == id => {
-                self.streams.insert(id, packet.arg0);
-                Ok(id)
+        loop {
+            let packet = self.receive()?;
+            if packet.arg1 == id {
+                match packet.command {
+                    A_OKAY => {
+                        self.streams.insert(id, packet.arg0);
+                        return Ok(id);
+                    }
+                    A_CLSE => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            "ADB service rejected OPEN",
+                        ))
+                    }
+                    _ => {}
+                }
             }
-            A_CLSE if packet.arg1 == id => Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "ADB service rejected OPEN",
-            )),
-            _ => Err(invalid("unexpected packet while opening ADB stream")),
+            if packet.command == A_WRTE {
+                self.send(&AdbPacket::new(
+                    A_OKAY,
+                    packet.arg1,
+                    packet.arg0,
+                    Vec::new(),
+                )?)?;
+                self.buffered.push_back((packet, true));
+            }
         }
     }
 
@@ -157,8 +252,21 @@ impl<S: Read + Write> AdbConnection<S> {
         let remote_id = self.remote_id(id)?;
         for chunk in bytes.chunks(A_MAX_DATA) {
             self.send(&AdbPacket::new(A_WRTE, id, remote_id, chunk.to_vec())?)?;
-            let ack = self.receive()?;
-            if ack.command != A_OKAY || ack.arg1 != id {
+            loop {
+                let packet = self.receive()?;
+                if packet.command == A_OKAY && packet.arg1 == id {
+                    break;
+                }
+                if packet.command == A_WRTE {
+                    self.send(&AdbPacket::new(
+                        A_OKAY,
+                        packet.arg1,
+                        packet.arg0,
+                        Vec::new(),
+                    )?)?;
+                    self.buffered.push_back((packet, true));
+                    continue;
+                }
                 return Err(invalid("ADB WRTE was not acknowledged"));
             }
         }
@@ -167,15 +275,43 @@ impl<S: Read + Write> AdbConnection<S> {
 
     pub fn read_stream(&mut self, id: u32) -> io::Result<Vec<u8>> {
         self.require_stream(id)?;
-        let packet = self.receive()?;
+        let buffered_index = self
+            .buffered
+            .iter()
+            .position(|(packet, _)| packet.arg1 == id && matches!(packet.command, A_WRTE | A_CLSE));
+        let (packet, already_acknowledged) = if let Some(index) = buffered_index {
+            self.buffered
+                .remove(index)
+                .expect("located buffered ADB packet")
+        } else {
+            loop {
+                let packet = self.receive()?;
+                if packet.arg1 == id && matches!(packet.command, A_WRTE | A_CLSE) {
+                    break (packet, false);
+                }
+                if packet.command == A_WRTE {
+                    self.send(&AdbPacket::new(
+                        A_OKAY,
+                        packet.arg1,
+                        packet.arg0,
+                        Vec::new(),
+                    )?)?;
+                    self.buffered.push_back((packet, true));
+                } else {
+                    self.buffered.push_back((packet, false));
+                }
+            }
+        };
         match packet.command {
             A_WRTE if packet.arg1 == id => {
-                self.send(&AdbPacket::new(
-                    A_OKAY,
-                    id,
-                    self.remote_id(id)?,
-                    Vec::new(),
-                )?)?;
+                if !already_acknowledged {
+                    self.send(&AdbPacket::new(
+                        A_OKAY,
+                        id,
+                        self.remote_id(id)?,
+                        Vec::new(),
+                    )?)?;
+                }
                 Ok(packet.payload)
             }
             A_CLSE if packet.arg1 == id => {
@@ -287,6 +423,9 @@ fn get_u32(bytes: &[u8]) -> u32 {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+fn protocol_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
 
 #[cfg(test)]
 mod tests {
@@ -385,5 +524,54 @@ mod tests {
         let second = c.open("sync:").unwrap();
         assert_eq!((first, second), (1, 2));
         assert_eq!(c.streams, HashMap::from([(1, 10), (2, 11)]));
+    }
+
+    #[test]
+    fn control_write_preserves_video_packets_on_the_other_stream() {
+        #[derive(Default)]
+        struct MockIo {
+            input: Cursor<Vec<u8>>,
+            output: Vec<u8>,
+        }
+        impl Read for MockIo {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.input.read(buf)
+            }
+        }
+        impl Write for MockIo {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.output.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut incoming = AdbPacket::new(A_WRTE, 9, 1, b"video".to_vec())
+            .unwrap()
+            .encode()
+            .unwrap();
+        incoming.extend(
+            AdbPacket::new(A_OKAY, 20, 2, Vec::new())
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let io = MockIo {
+            input: Cursor::new(incoming),
+            output: Vec::new(),
+        };
+        let mut connection = AdbConnection::new_connected(io);
+        connection.streams.insert(1, 9);
+        connection.streams.insert(2, 20);
+
+        connection.write_stream(2, b"touch packet").unwrap();
+        assert_eq!(connection.read_stream(1).unwrap(), b"video");
+        let io = connection.io;
+        let mut output = Cursor::new(io.output);
+        let first = AdbPacket::read_from(&mut output).unwrap();
+        let second = AdbPacket::read_from(&mut output).unwrap();
+        assert_eq!((first.command, first.arg0, first.arg1), (A_WRTE, 2, 20));
+        assert_eq!((second.command, second.arg0, second.arg1), (A_OKAY, 1, 9));
     }
 }

@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::thread;
 
+use crate::stream::demux::{ParameterSets, VideoCodec};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use winit::event_loop::EventLoopProxy;
 
@@ -32,6 +33,18 @@ pub enum AppEvent {
     },
     StreamEnded,
     DeviceClipboardChanged(String),
+    ConnectFailed(String),
+    VideoSessionDetected {
+        width: u32,
+        height: u32,
+        codec: VideoCodec,
+    },
+    VideoConfig(ParameterSets),
+    VideoFrame {
+        pts_us: u64,
+        data: Vec<u8>,
+    },
+    ReconnectRequested(DeviceEndpoint),
 }
 
 pub fn spawn_mdns_watchers(expected_service: String, proxy: EventLoopProxy<AppEvent>) {

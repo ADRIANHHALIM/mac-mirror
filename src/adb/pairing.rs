@@ -329,7 +329,7 @@ pub fn pair_device(address: SocketAddr, password: &str) -> io::Result<PeerInfo> 
     Ok(peer_info)
 }
 
-fn pairing_tls_config(
+pub(crate) fn pairing_tls_config(
     certs: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
 ) -> io::Result<Arc<ClientConfig>> {

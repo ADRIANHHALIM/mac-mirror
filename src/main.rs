@@ -8,6 +8,7 @@ pub mod qr;
 pub mod stream;
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 
@@ -16,7 +17,7 @@ use qr::PairingSession;
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -30,17 +31,25 @@ struct MacMirrorApp {
     status: String,
     pairing_in_progress: bool,
     paired_device_id: Option<String>,
+    connect_endpoint: Option<discovery::DeviceEndpoint>,
+    paired_ip: Option<std::net::IpAddr>,
+    connection_in_progress: bool,
+    video_dimensions: Option<(u32, u32)>,
     proxy: EventLoopProxy<AppEvent>,
     streaming: bool,
     keyboard: input::keyboard::KeyboardTranslator,
     modifiers: ModifiersState,
     pending_control: VecDeque<Vec<u8>>,
+    control_sender: Option<SyncSender<Vec<u8>>>,
+    pointer: input::pointer::PointerController,
     clipboard_sequence: u64,
     reconnect: stream::reconnect::ReconnectPolicy,
     #[cfg(target_os = "macos")]
     clipboard: macos::clipboard::SystemClipboard,
     #[cfg(target_os = "macos")]
     video_layer: Option<macos::video_layer::VideoLayer>,
+    #[cfg(target_os = "macos")]
+    video_pipeline: Option<macos::sample_buffer::SampleBufferPipeline>,
     window: Option<Arc<Window>>,
     context: Option<Context<Arc<Window>>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -53,17 +62,25 @@ impl MacMirrorApp {
             status: "Scan to pair".to_owned(),
             pairing_in_progress: false,
             paired_device_id: None,
+            connect_endpoint: None,
+            paired_ip: None,
+            connection_in_progress: false,
+            video_dimensions: None,
             proxy,
             streaming: false,
             keyboard: input::keyboard::KeyboardTranslator::default(),
             modifiers: ModifiersState::empty(),
             pending_control: VecDeque::new(),
+            control_sender: None,
+            pointer: input::pointer::PointerController::default(),
             clipboard_sequence: 0,
             reconnect: stream::reconnect::ReconnectPolicy::default(),
             #[cfg(target_os = "macos")]
             clipboard: macos::clipboard::SystemClipboard::default(),
             #[cfg(target_os = "macos")]
             video_layer: None,
+            #[cfg(target_os = "macos")]
+            video_pipeline: None,
             window: None,
             context: None,
             surface: None,
@@ -143,11 +160,46 @@ impl MacMirrorApp {
     fn queue_control_packets(&mut self, packets: Vec<Vec<u8>>) {
         const MAX_PENDING_CONTROL_PACKETS: usize = 64;
         for packet in packets {
+            if let Some(sender) = &self.control_sender {
+                match sender.try_send(packet) {
+                    Ok(()) | Err(TrySendError::Full(_)) => continue,
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.control_sender = None;
+                        continue;
+                    }
+                }
+            }
             if self.pending_control.len() == MAX_PENDING_CONTROL_PACKETS {
                 self.pending_control.pop_front();
             }
             self.pending_control.push_back(packet);
         }
+    }
+
+    fn begin_connection(&mut self, endpoint: discovery::DeviceEndpoint) {
+        if self.connection_in_progress {
+            return;
+        }
+        self.connection_in_progress = true;
+        self.set_status(format!("Connecting · {}", endpoint.ip));
+        let proxy = self.proxy.clone();
+        let (sender, receiver) = mpsc::sync_channel(64);
+        self.control_sender = Some(sender.clone());
+        while let Some(packet) = self.pending_control.pop_front() {
+            if sender.try_send(packet).is_err() {
+                break;
+            }
+        }
+        thread::spawn(move || run_mirror_session(endpoint, proxy, receiver));
+    }
+
+    fn update_pointer_dimensions(&mut self) {
+        let (Some(window), Some((width, height))) = (&self.window, self.video_dimensions) else {
+            return;
+        };
+        let size = window.inner_size();
+        self.pointer
+            .set_dimensions(size.width, size.height, width, height);
     }
 }
 
@@ -203,7 +255,8 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 #[cfg(target_os = "macos")]
                 if event.state == ElementState::Pressed
                     && self.modifiers.super_key()
-                    && event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)
+                    && event.physical_key
+                        == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)
                 {
                     if let Some(text) = self.clipboard.read_text() {
                         let packet = input::clipboard::encode_set_clipboard(
@@ -223,6 +276,33 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                     self.modifiers,
                 );
                 self.queue_control_packets(packets);
+            }
+            WindowEvent::CursorMoved { position, .. } if self.streaming => {
+                self.update_pointer_dimensions();
+                if let Some(packet) = self.pointer.cursor_moved(position.x, position.y) {
+                    self.queue_control_packets(vec![packet.to_vec()]);
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } if self.streaming => {
+                if let Some(packet) = self.pointer.primary_button(state == ElementState::Pressed) {
+                    self.queue_control_packets(vec![packet.to_vec()]);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.streaming => {
+                self.update_pointer_dimensions();
+                let (horizontal, vertical) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => (x, y),
+                    MouseScrollDelta::PixelDelta(position) => {
+                        (position.x as f32 / 40.0, position.y as f32 / 40.0)
+                    }
+                };
+                if let Some(packet) = self.pointer.scroll(horizontal, vertical) {
+                    self.queue_control_packets(vec![packet.to_vec()]);
+                }
             }
             _ => {}
         }
@@ -255,8 +335,15 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 });
             }
             AppEvent::ConnectDetected(endpoint) => {
-                if self.streaming { return; }
-                self.set_status(format!("Device available · {}", endpoint.ip));
+                self.connect_endpoint = Some(endpoint.clone());
+                if self.streaming || self.connection_in_progress {
+                    return;
+                }
+                if self.paired_device_id.is_some() && self.paired_ip == Some(endpoint.ip) {
+                    self.begin_connection(endpoint);
+                } else {
+                    self.set_status(format!("Device found · {} · scan to pair", endpoint.ip));
+                }
             }
             AppEvent::PairingCompleted {
                 endpoint,
@@ -264,7 +351,19 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
             } => {
                 self.pairing_in_progress = false;
                 self.paired_device_id = Some(device_id);
-                self.set_status(format!("Paired with {}", endpoint.ip));
+                self.paired_ip = Some(endpoint.ip);
+                if let Some(connect) = self
+                    .connect_endpoint
+                    .clone()
+                    .filter(|item| item.ip == endpoint.ip)
+                {
+                    self.begin_connection(connect);
+                } else {
+                    self.set_status(format!(
+                        "Paired with {} · waiting for Wi-Fi service",
+                        endpoint.ip
+                    ));
+                }
             }
             AppEvent::PairingFailed { endpoint, reason } => {
                 self.pairing_in_progress = false;
@@ -291,7 +390,6 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
             }
             AppEvent::StreamEnded => {
                 self.streaming = false;
-                let delay = self.reconnect.next_delay();
                 #[cfg(target_os = "macos")]
                 if let Some(layer) = &self.video_layer {
                     layer.set_visible(false);
@@ -300,7 +398,7 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 if let Some(window) = &self.window {
                     let _ = window.request_inner_size(LogicalSize::new(560.0, 600.0));
                 }
-                self.set_status(format!("Reconnecting · retry in {} ms", delay.as_millis()));
+                self.set_status("Connection lost · preparing to reconnect".to_owned());
                 self.redraw();
             }
             AppEvent::DeviceClipboardChanged(text) => {
@@ -309,7 +407,136 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                     let _ = self.clipboard.write_text(&text);
                 }
             }
+            AppEvent::ConnectFailed(reason) => {
+                self.connection_in_progress = false;
+                if let Some(endpoint) = self
+                    .connect_endpoint
+                    .clone()
+                    .filter(|item| Some(item.ip) == self.paired_ip)
+                {
+                    let delay = self.reconnect.next_delay();
+                    self.set_status(format!(
+                        "Connection failed · retry in {} ms · {reason}",
+                        delay.as_millis()
+                    ));
+                    let proxy = self.proxy.clone();
+                    thread::spawn(move || {
+                        thread::sleep(delay);
+                        let _ = proxy.send_event(AppEvent::ReconnectRequested(endpoint));
+                    });
+                } else {
+                    self.set_status(format!("Connection failed · {reason}"));
+                }
+            }
+            AppEvent::ReconnectRequested(endpoint) => {
+                if !self.connection_in_progress && !self.streaming {
+                    self.begin_connection(endpoint);
+                }
+            }
+            AppEvent::VideoSessionDetected {
+                width,
+                height,
+                codec,
+            } => {
+                self.video_dimensions = Some((width, height));
+                self.update_pointer_dimensions();
+                #[cfg(target_os = "macos")]
+                if let Some(layer) = &self.video_layer {
+                    self.video_pipeline = Some(macos::sample_buffer::SampleBufferPipeline::new(
+                        layer, codec,
+                    ));
+                }
+            }
+            AppEvent::VideoConfig(sets) =>
+            {
+                #[cfg(target_os = "macos")]
+                if let Some(pipeline) = &mut self.video_pipeline {
+                    if let Err(error) = pipeline.set_parameter_sets(&sets) {
+                        self.set_status(format!("Video decoder setup failed · {error}"));
+                    }
+                }
+            }
+            AppEvent::VideoFrame { pts_us, data } =>
+            {
+                #[cfg(target_os = "macos")]
+                if let Some(pipeline) = &self.video_pipeline {
+                    match pipeline.enqueue(&data, pts_us) {
+                        Ok(()) => {
+                            if !self.streaming {
+                                self.streaming = true;
+                                if let (Some(window), Some((width, height))) =
+                                    (&self.window, self.video_dimensions)
+                                {
+                                    let (size, scale) = fit_video_window(width, height, window);
+                                    let _ = window.request_inner_size(size);
+                                    self.set_status(format!(
+                                        "Mirroring · {width}×{height} · {scale:.2}×"
+                                    ));
+                                }
+                                if let Some(layer) = &self.video_layer {
+                                    layer.set_visible(true);
+                                    layer.resize_to_view();
+                                }
+                                self.redraw();
+                            }
+                        }
+                        Err(error) => self.set_status(format!("Video frame failed · {error}")),
+                    }
+                }
+            }
         }
+    }
+}
+
+fn run_mirror_session(
+    endpoint: discovery::DeviceEndpoint,
+    proxy: EventLoopProxy<AppEvent>,
+    controls: mpsc::Receiver<Vec<u8>>,
+) {
+    let result = (|| -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let identity = adb::keys::LocalIdentity::load_or_create()?;
+        let address = std::net::SocketAddr::new(endpoint.ip, endpoint.port);
+        let mut connection = adb::protocol::AdbConnection::<
+            rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>,
+        >::connect_wireless(address, &identity)?;
+        let mut session = stream::session::MirrorSession::start(
+            &mut connection,
+            stream::session::SessionConfig::default(),
+        )?;
+        let reader = stream::session::AdbVideoReader::new(&mut session);
+        let mut video = stream::demux::ScrcpyVideoReader::new(reader)?;
+        let codec = video.codec;
+        let mut sets = stream::demux::ParameterSets::default();
+        let mut access_unit = Vec::new();
+        loop {
+            match video.next_event_owned()? {
+                stream::demux::OwnedVideoEvent::Session(size) => {
+                    let _ = proxy.send_event(AppEvent::VideoSessionDetected {
+                        width: size.width,
+                        height: size.height,
+                        codec,
+                    });
+                }
+                stream::demux::OwnedVideoEvent::Packet { meta, data } => {
+                    stream::demux::annex_b_to_avcc(codec, &data, &mut access_unit, &mut sets)?;
+                    if meta.is_config {
+                        let _ = proxy.send_event(AppEvent::VideoConfig(sets.clone()));
+                    } else if let Some(pts_us) = meta.pts_us {
+                        let _ = proxy.send_event(AppEvent::VideoFrame {
+                            pts_us,
+                            data: access_unit.clone(),
+                        });
+                    }
+                }
+            }
+            while let Ok(packet) = controls.try_recv() {
+                video.reader_mut().send_control(&packet)?;
+            }
+        }
+    })();
+    let _ = proxy.send_event(AppEvent::StreamEnded);
+    if let Err(error) = result {
+        let _ = proxy.send_event(AppEvent::ConnectFailed(error.to_string()));
     }
 }
 

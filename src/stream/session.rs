@@ -2,6 +2,7 @@
 //! ADB streams. The ADB connection itself must already be authenticated TLS.
 
 use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 use crate::adb::deploy::{cleanup_server, deploy_server};
 use crate::adb::protocol::AdbConnection;
@@ -62,7 +63,7 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
         let scid_hex = format!("{scid:08x}");
         let socket = format!("scrcpy_{scid_hex}");
         let command = format!(
-            "shell:CLASSPATH=/data/local/tmp/macmirror-server.jar app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid_hex} tunnel_forward=true audio={} audio_codec=raw audio_bit_rate=128K control=true video=true max_fps={} max_size={} video_bit_rate={}M video_codec=h264 cleanup=false log_level=error >/dev/null 2>&1",
+            "shell:CLASSPATH=/data/local/tmp/macmirror-server.jar app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} scid={scid_hex} tunnel_forward=false send_device_meta=false send_dummy_byte=false send_stream_meta=true audio={} audio_codec=raw audio_bit_rate=128K control=true video=true max_fps={} max_size={} video_bit_rate={}M video_codec=h264 cleanup=false log_level=error >/dev/null 2>&1",
             config.audio, config.max_fps, config.max_size, config.video_bit_rate_mbps
         );
         let shell_id = match adb.open(&command) {
@@ -75,9 +76,9 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
 
         // scrcpy opens video, optional audio, then control sockets.
         let result = (|| {
-            let video_id = adb.open(&format!("localabstract:{socket}"))?;
+            let video_id = open_scrcpy_socket(adb, &socket)?;
             let audio_id = if config.audio {
-                match adb.open(&format!("localabstract:{socket}")) {
+                match open_scrcpy_socket(adb, &socket) {
                     Ok(id) => Some(id),
                     Err(error) => {
                         let _ = adb.close(video_id);
@@ -87,7 +88,7 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
             } else {
                 None
             };
-            let control_id = match adb.open(&format!("localabstract:{socket}")) {
+            let control_id = match open_scrcpy_socket(adb, &socket) {
                 Ok(id) => id,
                 Err(error) => {
                     if let Some(audio_id) = audio_id {
@@ -125,9 +126,7 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
     }
 
     pub fn receive_audio_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
-        self.audio_id
-            .map(|id| self.adb.read_stream(id))
-            .transpose()
+        self.audio_id.map(|id| self.adb.read_stream(id)).transpose()
     }
 
     /// Close all channels and remove the temporary server artifact while the
@@ -141,7 +140,15 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
             return Ok(());
         }
         let mut first_error = None;
-        for id in [Some(self.control_id), self.audio_id, Some(self.video_id), Some(self.shell_id)].into_iter().flatten() {
+        for id in [
+            Some(self.control_id),
+            self.audio_id,
+            Some(self.video_id),
+            Some(self.shell_id),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if let Err(error) = self.adb.close(id) {
                 first_error.get_or_insert(error);
             }
@@ -151,6 +158,69 @@ impl<'a, S: Read + Write> MirrorSession<'a, S> {
         }
         self.stopped = true;
         first_error.map_or(Ok(()), Err)
+    }
+}
+
+fn open_scrcpy_socket<S: Read + Write>(
+    adb: &mut AdbConnection<S>,
+    socket: &str,
+) -> io::Result<u32> {
+    let service = format!("localabstract:{socket}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match adb.open(&service) {
+            Ok(id) => return Ok(id),
+            Err(error)
+                if error.kind() == io::ErrorKind::ConnectionRefused
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Adapter that presents ADB video WRTE payloads as a continuous byte stream
+/// to the scrcpy frame parser.
+pub struct AdbVideoReader<'session, 'connection, S: Read + Write> {
+    session: &'session mut MirrorSession<'connection, S>,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl<S: Read + Write> AdbVideoReader<'_, '_, S> {
+    pub fn send_control(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.session.send_control(packet)
+    }
+}
+
+impl<'session, 'connection, S: Read + Write> AdbVideoReader<'session, 'connection, S> {
+    pub fn new(session: &'session mut MirrorSession<'connection, S>) -> Self {
+        Self {
+            session,
+            pending: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl<S: Read + Write> Read for AdbVideoReader<'_, '_, S> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if self.offset == self.pending.len() {
+            self.pending = self.session.receive_video_chunk()?;
+            self.offset = 0;
+            if self.pending.is_empty() {
+                return Ok(0);
+            }
+        }
+        let count = output.len().min(self.pending.len() - self.offset);
+        output[..count].copy_from_slice(&self.pending[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
     }
 }
 
