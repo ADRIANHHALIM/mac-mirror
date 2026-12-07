@@ -17,6 +17,14 @@ pub struct DeviceEndpoint {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     PairingDetected(DeviceEndpoint),
+    PairingCompleted {
+        endpoint: DeviceEndpoint,
+        device_id: String,
+    },
+    PairingFailed {
+        endpoint: DeviceEndpoint,
+        reason: String,
+    },
     ConnectDetected(DeviceEndpoint),
 }
 

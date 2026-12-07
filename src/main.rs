@@ -3,6 +3,7 @@ pub mod discovery;
 pub mod qr;
 
 use std::sync::Arc;
+use std::thread;
 
 use discovery::AppEvent;
 use qr::PairingSession;
@@ -10,7 +11,7 @@ use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 const BACKGROUND: u32 = 0x00ff_ffff;
@@ -20,16 +21,22 @@ const QUIET_ZONE: usize = 4;
 struct MacMirrorApp {
     session: PairingSession,
     status: String,
+    pairing_in_progress: bool,
+    paired_device_id: Option<String>,
+    proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     context: Option<Context<Arc<Window>>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
 }
 
 impl MacMirrorApp {
-    fn new(session: PairingSession) -> Self {
+    fn new(session: PairingSession, proxy: EventLoopProxy<AppEvent>) -> Self {
         Self {
             session,
             status: "Scan to pair".to_owned(),
+            pairing_in_progress: false,
+            paired_device_id: None,
+            proxy,
             window: None,
             context: None,
             surface: None,
@@ -141,10 +148,44 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PairingDetected(endpoint) => {
-                self.set_status(format!("Pairing {}:{}", endpoint.ip, endpoint.port))
+                if self.pairing_in_progress || self.paired_device_id.is_some() {
+                    return;
+                }
+                self.pairing_in_progress = true;
+                self.set_status(format!("Pairing {}:{}", endpoint.ip, endpoint.port));
+                let password = self.session.password.clone();
+                let proxy = self.proxy.clone();
+                thread::spawn(move || {
+                    let address = std::net::SocketAddr::new(endpoint.ip, endpoint.port);
+                    let outcome = crate::adb::pairing::pair_device(address, &password);
+                    let event = match outcome {
+                        Ok(peer) => AppEvent::PairingCompleted {
+                            endpoint,
+                            device_id: String::from_utf8_lossy(&peer.data).into_owned(),
+                        },
+                        Err(error) => AppEvent::PairingFailed {
+                            endpoint,
+                            reason: error.to_string(),
+                        },
+                    };
+                    let _ = proxy.send_event(event);
+                });
             }
-            AppEvent::ConnectDetected(endpoint) => {
-                self.set_status(format!("Connecting {}:{}", endpoint.ip, endpoint.port))
+            AppEvent::ConnectDetected(endpoint) => self.set_status(format!(
+                "Connect service found {}:{}",
+                endpoint.ip, endpoint.port
+            )),
+            AppEvent::PairingCompleted {
+                endpoint,
+                device_id,
+            } => {
+                self.pairing_in_progress = false;
+                self.paired_device_id = Some(device_id);
+                self.set_status(format!("Paired with {}", endpoint.ip));
+            }
+            AppEvent::PairingFailed { endpoint, reason } => {
+                self.pairing_in_progress = false;
+                self.set_status(format!("Pairing failed for {}: {reason}", endpoint.ip));
             }
         }
     }
@@ -154,7 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session = PairingSession::generate();
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     discovery::spawn_mdns_watchers(session.service_name.clone(), event_loop.create_proxy());
-    let mut app = MacMirrorApp::new(session);
+    let mut app = MacMirrorApp::new(session, event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
     Ok(())
 }
