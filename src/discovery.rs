@@ -35,7 +35,7 @@ pub fn spawn_mdns_watchers(expected_service: String, proxy: EventLoopProxy<AppEv
         while let Ok(event) = pairing_rx.recv() {
             if let ServiceEvent::ServiceResolved(info) = event {
                 let fullname = info.get_fullname().to_string();
-                if fullname.starts_with(&expected_service) {
+                if pairing_instance_matches(&fullname, &expected_service) {
                     if let Some(ip) = pick_ipv4(&info) {
                         let _ = proxy_pair.send_event(AppEvent::PairingDetected(DeviceEndpoint {
                             fullname,
@@ -62,6 +62,11 @@ pub fn spawn_mdns_watchers(expected_service: String, proxy: EventLoopProxy<AppEv
             }
         }
     });
+}
+
+fn pairing_instance_matches(fullname: &str, expected_service: &str) -> bool {
+    let expected_fullname = format!("{expected_service}.{PAIRING_SERVICE}");
+    fullname.eq_ignore_ascii_case(&expected_fullname)
 }
 
 fn pick_ipv4(info: &mdns_sd::ServiceInfo) -> Option<IpAddr> {
