@@ -28,7 +28,7 @@ Idle (QR Display)
 
 ### Idle (QR Display)
 
-- Generate a fresh high-entropy session service name and six-digit pairing password.
+- Generate a fresh Android-compatible `studio-<random-10>` service name and a high-entropy QR pairing password.
 - Render a sharp monochrome QR code containing the Android Wireless Debugging pairing payload, with a valid quiet zone.
 - Browse local network ADB connection services for a previously paired device. A discovered trusted device may skip QR pairing and enter Connecting.
 - Show concise status without exposing private key material.
@@ -36,9 +36,9 @@ Idle (QR Display)
 ### Pairing (mDNS + SPAKE2)
 
 - Browse `_adb-tls-pairing._tcp.local.` and accept only the service instance associated with the current QR session.
-- Use the pairing PIN and TLS exporter material in the authenticated pairing protocol.
+- Use the QR password directly as the SPAKE2 secret; do not mix in TLS exporter bytes.
 - Reject malformed, mismatched, or unauthenticated peers. Never persist the session PIN.
-- On success, retain the device identity needed for later authenticated auto-connect and proceed to Connecting.
+- On success, persist the returned device GUID with the local identity, match it to connect-service advertisements after app restart, and proceed to Connecting.
 - On timeout or failure, close the pairing socket, discard transient secrets, and present a recoverable error with the QR screen available again.
 
 ### Connecting (ADB-over-TLS)

@@ -26,7 +26,9 @@ pub enum AppEvent {
         endpoint: DeviceEndpoint,
         reason: String,
     },
+    PairingServiceMismatch(DeviceEndpoint),
     ConnectDetected(DeviceEndpoint),
+    PairingDiscoveryTimeout(IpAddr),
     FirstVideoFrame {
         width: u32,
         height: u32,
@@ -62,13 +64,16 @@ pub fn spawn_mdns_watchers(expected_service: String, proxy: EventLoopProxy<AppEv
         while let Ok(event) = pairing_rx.recv() {
             if let ServiceEvent::ServiceResolved(info) = event {
                 let fullname = info.get_fullname().to_string();
-                if pairing_instance_matches(&fullname, &expected_service) {
-                    if let Some(ip) = pick_ipv4(&info) {
-                        let _ = proxy_pair.send_event(AppEvent::PairingDetected(DeviceEndpoint {
-                            fullname,
-                            ip,
-                            port: info.get_port(),
-                        }));
+                if let Some(ip) = pick_ipv4(&info) {
+                    let endpoint = DeviceEndpoint {
+                        fullname: fullname.clone(),
+                        ip,
+                        port: info.get_port(),
+                    };
+                    if pairing_instance_matches(&fullname, &expected_service) {
+                        let _ = proxy_pair.send_event(AppEvent::PairingDetected(endpoint));
+                    } else {
+                        let _ = proxy_pair.send_event(AppEvent::PairingServiceMismatch(endpoint));
                     }
                 }
             }
@@ -96,10 +101,41 @@ fn pairing_instance_matches(fullname: &str, expected_service: &str) -> bool {
     fullname.eq_ignore_ascii_case(&expected_fullname)
 }
 
+pub fn connect_service_matches(fullname: &str, device_guid: &str) -> bool {
+    let suffix = format!(".{CONNECT_SERVICE}");
+    fullname
+        .strip_suffix(&suffix)
+        .is_some_and(|instance_name| instance_name == device_guid)
+}
+
 fn pick_ipv4(info: &mdns_sd::ServiceInfo) -> Option<IpAddr> {
     info.get_addresses()
         .iter()
         .find(|ip| ip.is_ipv4())
         .or_else(|| info.get_addresses().iter().next())
         .copied()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{connect_service_matches, pairing_instance_matches, CONNECT_SERVICE};
+
+    #[test]
+    fn pairing_service_requires_the_current_qr_instance() {
+        assert!(pairing_instance_matches(
+            "studio-abc1234567._adb-tls-pairing._tcp.local.",
+            "studio-abc1234567"
+        ));
+        assert!(!pairing_instance_matches(
+            "studio-other1234._adb-tls-pairing._tcp.local.",
+            "studio-abc1234567"
+        ));
+    }
+
+    #[test]
+    fn saved_device_guid_matches_only_its_connect_instance() {
+        let fullname = format!("device-guid-123.{CONNECT_SERVICE}");
+        assert!(connect_service_matches(&fullname, "device-guid-123"));
+        assert!(!connect_service_matches(&fullname, "another-device"));
+    }
 }

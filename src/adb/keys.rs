@@ -19,6 +19,7 @@ const RSA_WORDS: usize = RSA_BITS / 32;
 const IDENTITY_DIR: &str = "MacMirror";
 const PRIVATE_KEY_FILE: &str = "adbkey.pem";
 const CERTIFICATE_FILE: &str = "adbcert.pem";
+const PAIRED_DEVICE_FILE: &str = "paired-device-guid";
 const ADB_KEY_COMMENT: &str = "macmirror@host";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,10 +31,15 @@ pub struct LocalIdentity {
 
 impl LocalIdentity {
     pub fn load_or_create() -> io::Result<Self> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-        Self::load_or_create_at(&home.join("Library/Application Support").join(IDENTITY_DIR))
+        Self::load_or_create_at(&identity_directory()?)
+    }
+
+    pub fn load_paired_device_guid() -> io::Result<Option<String>> {
+        load_paired_device_guid_at(&identity_directory()?)
+    }
+
+    pub fn save_paired_device_guid(guid: &str) -> io::Result<()> {
+        save_paired_device_guid_at(&identity_directory()?, guid)
     }
 
     fn load_or_create_at(directory: &Path) -> io::Result<Self> {
@@ -80,6 +86,42 @@ impl LocalIdentity {
             adb_public_key,
         })
     }
+}
+
+fn identity_directory() -> io::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+    Ok(home.join("Library/Application Support").join(IDENTITY_DIR))
+}
+
+fn load_paired_device_guid_at(directory: &Path) -> io::Result<Option<String>> {
+    let path = directory.join(PAIRED_DEVICE_FILE);
+    let guid = match fs::read_to_string(path) {
+        Ok(guid) => guid,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let guid = guid.trim().to_owned();
+    validate_device_guid(&guid)?;
+    Ok(Some(guid))
+}
+
+fn save_paired_device_guid_at(directory: &Path, guid: &str) -> io::Result<()> {
+    validate_device_guid(guid)?;
+    fs::create_dir_all(directory)?;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    write_private_file(&directory.join(PAIRED_DEVICE_FILE), guid.as_bytes())
+}
+
+fn validate_device_guid(guid: &str) -> io::Result<()> {
+    if guid.is_empty() || guid.len() > 255 || guid.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid paired ADB device GUID",
+        ));
+    }
+    Ok(())
 }
 
 fn adb_certificate_params() -> CertificateParams {
@@ -177,7 +219,10 @@ fn other_error(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{LocalIdentity, ADB_KEY_COMMENT, CERTIFICATE_FILE, PRIVATE_KEY_FILE};
+    use super::{
+        load_paired_device_guid_at, save_paired_device_guid_at, LocalIdentity, ADB_KEY_COMMENT,
+        CERTIFICATE_FILE, PAIRED_DEVICE_FILE, PRIVATE_KEY_FILE,
+    };
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use std::fs;
@@ -228,6 +273,26 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(bytes[520..524].try_into().unwrap()),
             65_537
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn paired_device_guid_persists_with_private_permissions() {
+        let directory = temporary_directory();
+        assert_eq!(load_paired_device_guid_at(&directory).unwrap(), None);
+        save_paired_device_guid_at(&directory, "device-guid-123").unwrap();
+        assert_eq!(
+            load_paired_device_guid_at(&directory).unwrap().as_deref(),
+            Some("device-guid-123")
+        );
+        assert_eq!(
+            fs::metadata(directory.join(PAIRED_DEVICE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
         fs::remove_dir_all(directory).unwrap();
     }

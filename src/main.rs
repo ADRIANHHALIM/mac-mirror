@@ -34,6 +34,8 @@ struct MacMirrorApp {
     connect_endpoint: Option<discovery::DeviceEndpoint>,
     paired_ip: Option<std::net::IpAddr>,
     pairing_error: Option<(std::net::IpAddr, String)>,
+    pairing_service_mismatch: Option<(std::net::IpAddr, String)>,
+    pairing_watchdog_ip: Option<std::net::IpAddr>,
     connection_in_progress: bool,
     video_dimensions: Option<(u32, u32)>,
     proxy: EventLoopProxy<AppEvent>,
@@ -57,15 +59,26 @@ struct MacMirrorApp {
 }
 
 impl MacMirrorApp {
-    fn new(session: PairingSession, proxy: EventLoopProxy<AppEvent>) -> Self {
+    fn new(
+        session: PairingSession,
+        proxy: EventLoopProxy<AppEvent>,
+        paired_device_id: Option<String>,
+    ) -> Self {
+        let status = if paired_device_id.is_some() {
+            "Waiting for paired device"
+        } else {
+            "Scan with Wireless Debugging"
+        };
         Self {
             session,
-            status: "Scan to pair".to_owned(),
+            status: status.to_owned(),
             pairing_in_progress: false,
-            paired_device_id: None,
+            paired_device_id,
             connect_endpoint: None,
             paired_ip: None,
             pairing_error: None,
+            pairing_service_mismatch: None,
+            pairing_watchdog_ip: None,
             connection_in_progress: false,
             video_dimensions: None,
             proxy,
@@ -212,7 +225,7 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
         }
 
         let attributes: WindowAttributes = Window::default_attributes()
-            .with_title("MacMirror — Scan to pair")
+            .with_title(format!("MacMirror — {}", self.status))
             .with_inner_size(LogicalSize::new(560.0, 600.0))
             .with_min_inner_size(LogicalSize::new(320.0, 360.0));
         let window = Arc::new(event_loop.create_window(attributes).expect("create window"));
@@ -313,10 +326,13 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PairingDetected(endpoint) => {
-                if self.pairing_in_progress || self.paired_device_id.is_some() {
+                if self.pairing_in_progress
+                    || (self.paired_device_id.is_some() && self.paired_ip == Some(endpoint.ip))
+                {
                     return;
                 }
                 self.pairing_error = None;
+                self.pairing_service_mismatch = None;
                 self.pairing_in_progress = true;
                 self.set_status(format!("Pairing {}:{}", endpoint.ip, endpoint.port));
                 let password = self.session.password.clone();
@@ -342,7 +358,22 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 if self.streaming || self.connection_in_progress {
                     return;
                 }
-                if self.paired_device_id.is_some() && self.paired_ip == Some(endpoint.ip) {
+                if self.pairing_watchdog_ip != Some(endpoint.ip) {
+                    self.pairing_watchdog_ip = Some(endpoint.ip);
+                    let proxy = self.proxy.clone();
+                    let ip = endpoint.ip;
+                    thread::spawn(move || {
+                        thread::sleep(std::time::Duration::from_secs(20));
+                        let _ = proxy.send_event(AppEvent::PairingDiscoveryTimeout(ip));
+                    });
+                }
+                let saved_device_matches = self.paired_device_id.as_deref().is_some_and(|guid| {
+                    discovery::connect_service_matches(&endpoint.fullname, guid)
+                });
+                if saved_device_matches
+                    || (self.paired_device_id.is_some() && self.paired_ip == Some(endpoint.ip))
+                {
+                    self.paired_ip = Some(endpoint.ip);
                     self.begin_connection(endpoint);
                 } else {
                     if let Some((failed_ip, reason)) = &self.pairing_error {
@@ -353,7 +384,47 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                             return;
                         }
                     }
-                    self.set_status(format!("Device found · {} · scan to pair", endpoint.ip));
+                    if let Some((mismatch_ip, _)) = &self.pairing_service_mismatch {
+                        if *mismatch_ip == endpoint.ip {
+                            self.set_status(
+                                "Pairing QR mismatch · scan the QR currently shown".to_owned(),
+                            );
+                            return;
+                        }
+                    }
+                    self.set_status(format!(
+                        "Device found · {} · awaiting Wireless Debugging QR",
+                        endpoint.ip
+                    ));
+                }
+            }
+            AppEvent::PairingServiceMismatch(endpoint) => {
+                self.pairing_service_mismatch = Some((endpoint.ip, endpoint.fullname.clone()));
+                if !self.pairing_in_progress
+                    && self
+                        .connect_endpoint
+                        .as_ref()
+                        .is_some_and(|connect| connect.ip == endpoint.ip)
+                {
+                    self.set_status("Pairing QR mismatch · scan the QR currently shown".to_owned());
+                }
+            }
+            AppEvent::PairingDiscoveryTimeout(ip) => {
+                if !self.pairing_in_progress
+                    && self.paired_device_id.is_none()
+                    && self.pairing_error.is_none()
+                    && self
+                        .connect_endpoint
+                        .as_ref()
+                        .is_some_and(|endpoint| endpoint.ip == ip)
+                    && !self
+                        .pairing_service_mismatch
+                        .as_ref()
+                        .is_some_and(|(mismatch_ip, _)| *mismatch_ip == ip)
+                {
+                    self.set_status(
+                        "No QR pairing request · use Wireless Debugging's scanner".to_owned(),
+                    );
                 }
             }
             AppEvent::PairingCompleted {
@@ -362,6 +433,7 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
             } => {
                 self.pairing_in_progress = false;
                 self.pairing_error = None;
+                let _ = crate::adb::keys::LocalIdentity::save_paired_device_guid(&device_id);
                 self.paired_device_id = Some(device_id);
                 self.paired_ip = Some(endpoint.ip);
                 if let Some(connect) = self
@@ -574,7 +646,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session = PairingSession::generate();
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     discovery::spawn_mdns_watchers(session.service_name.clone(), event_loop.create_proxy());
-    let mut app = MacMirrorApp::new(session, event_loop.create_proxy());
+    let paired_device_id = crate::adb::keys::LocalIdentity::load_paired_device_guid()
+        .ok()
+        .flatten();
+    let mut app = MacMirrorApp::new(session, event_loop.create_proxy(), paired_device_id);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

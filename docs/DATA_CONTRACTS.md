@@ -13,7 +13,7 @@ WIFI:T:ADB;S:<service-name>;P:<password>;;
 - `T:ADB` selects Android's special ADB QR handler; this is not a Wi-Fi network password.
 - `S` carries the requested mDNS pairing service instance name, not an SSID. The advertised pairing instance must match this name exactly.
 - `P` carries the shared pairing secret. The Android QR handler uses the values to start its pairing service; the Mac connects to the resulting pairing advertisement.
-- The baseline product payload uses a cryptographically random `MacMirror-<hex>` service name and a six-digit decimal password. Only characters valid in the ADB QR field grammar may be emitted; no unescaped semicolon is allowed in either value.
+- The QR service name must use Android Studio's `studio-<random-10>` form. MacMirror generates ten alphanumeric characters for that suffix and a twelve-character alphanumeric password. Only characters valid in the ADB QR field grammar may be emitted; no unescaped semicolon is allowed in either value.
 - The QR code is rendered with a four-module quiet zone. The QR matrix itself contains only the encoded symbol; quiet-zone modules belong to the renderer.
 
 Android's QR pairing flow requires a system Wireless Debugging QR scanner. Device software that lacks that scanner must use the documented pairing-code flow instead; QR support must be confirmed on the target Android build. See [AOSP's ADB Wi-Fi architecture](https://android.googlesource.com/platform/packages/modules/adb/%2B/refs/tags/android-vts-15.0_r2/docs/dev/adb_wifi.md) and [Android Settings' ADB QR parser](https://android.googlesource.com/platform/packages/apps/Settings/%2B/refs/heads/main/src/com/android/settings/wifi/dpp/AdbQrCode.java).
@@ -31,7 +31,7 @@ The SRV record supplies the current TCP port; the target's address records suppl
 
 ## ADB Wireless Debugging pairing
 
-The pairing stream runs over TLS 1.3. Both sides present certificates; pairing authentication is based on the shared QR password and the ADB TLS exporter material. The Android implementation appends 64 bytes of TLS exporter output, using label bytes `adb-label\0` (the C string terminator is included), to the password before SPAKE2. The exporter context is absent. This binds the SPAKE2 exchange to this TLS connection.
+The pairing stream runs over TLS 1.3. Both sides present certificates; pairing authentication uses the QR `P` password directly as the SPAKE2 secret. Do not append TLS exporter bytes to the SPAKE2 input. The `adb-label` exporter belongs to the separate ADB transport TLS protocol, not the Wireless Debugging pairing exchange.
 
 ### Pairing packet header
 
@@ -54,7 +54,7 @@ The plaintext PeerInfo is exactly 8192 bytes:
 | 0 | 1 | peer-info type: `0` = `ADB_RSA_PUB_KEY`; `1` = `ADB_DEVICE_GUID` |
 | 1 | 8191 | type-specific bytes, zero padded; textual values are NUL terminated |
 
-The Mac sends type `0` with the standard Android ADB RSA public-key text (base64-encoded Android `RSAPublicKey` structure, one space, comment, terminating NUL). Android responds with type `1` and its device GUID. Encrypt the entire 8192-byte PeerInfo through the SPAKE2-derived pairing cipher before framing it as `PEER_INFO`; the ciphertext length is the header payload length. Store the returned device GUID with the Mac identity to associate later connect advertisements.
+The Mac sends type `0` with the standard Android ADB RSA public-key text (base64-encoded Android `RSAPublicKey` structure, one space, comment, terminating NUL). Android responds with type `1` and its device GUID. Encrypt the entire 8192-byte PeerInfo through the SPAKE2-derived pairing cipher before framing it as `PEER_INFO`; the ciphertext length is the header payload length. Persist the returned device GUID alongside the Mac identity and match it to the connect-service instance name for auto-reconnect across app launches.
 
 Reference implementation: [AOSP pairing connection](https://android.googlesource.com/platform/packages/modules/adb/%2B/refs/heads/main/pairing_connection/pairing_connection.cpp), [PeerInfo definition](https://android.googlesource.com/platform/system/core/%2B/d179cbc/adb/pairing/pairing_connection/include/adb/pairing/pairing_connection.h), and [pairing packet types](https://android.googlesource.com/platform/system/core.git/%2B/979f3d0116ee62b1461c94899ad7d82d2c00cd3e/adb/proto/pairing.proto).
 
