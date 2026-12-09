@@ -130,12 +130,12 @@ enum Role {
 }
 
 impl AospSpake2 {
-    pub fn client(password_and_exporter: &[u8]) -> io::Result<Self> {
-        Self::new(Role::Client, password_and_exporter)
+    pub fn client(password: &[u8]) -> io::Result<Self> {
+        Self::new(Role::Client, password)
     }
 
-    pub fn server(password_and_exporter: &[u8]) -> io::Result<Self> {
-        Self::new(Role::Server, password_and_exporter)
+    pub fn server(password: &[u8]) -> io::Result<Self> {
+        Self::new(Role::Server, password)
     }
 
     fn new(role: Role, password: &[u8]) -> io::Result<Self> {
@@ -289,13 +289,10 @@ pub fn pair_device(address: SocketAddr, password: &str) -> io::Result<PeerInfo> 
         tls.conn.complete_io(&mut tls.sock).map_err(other_error)?;
     }
 
-    let mut exporter = [0u8; 64];
-    tls.conn
-        .export_keying_material(&mut exporter, b"adb-label\0", None)
-        .map_err(other_error)?;
-    let mut secret = password.as_bytes().to_vec();
-    secret.extend_from_slice(&exporter);
-    let spake = AospSpake2::client(&secret)?;
+    // ADB's QR `P:` value is the SPAKE2 password itself. AOSP does not mix
+    // the TLS exporter into this input; doing so makes the peers derive
+    // different SPAKE2 keys and causes an encrypted PeerInfo failure.
+    let spake = spake2_from_qr_password(password)?;
     write_packet(&mut tls, SPAKE2_MSG, spake.message())?;
     let (packet_type, peer_spake) = read_packet(&mut tls)?;
     if packet_type != SPAKE2_MSG {
@@ -327,6 +324,10 @@ pub fn pair_device(address: SocketAddr, password: &str) -> io::Result<PeerInfo> 
         ));
     }
     Ok(peer_info)
+}
+
+fn spake2_from_qr_password(password: &str) -> io::Result<AospSpake2> {
+    AospSpake2::client(password.as_bytes())
 }
 
 pub(crate) fn pairing_tls_config(
@@ -479,8 +480,8 @@ const N_POINT: CompressedEdwardsY = CompressedEdwardsY([
 #[cfg(test)]
 mod tests {
     use super::{
-        read_packet, write_packet, AospSpake2, PairingCipher, PairingPacketHeader, PeerInfo,
-        PEER_INFO, SPAKE2_MSG,
+        read_packet, spake2_from_qr_password, write_packet, AospSpake2, PairingCipher,
+        PairingPacketHeader, PeerInfo, PEER_INFO, SPAKE2_MSG,
     };
     use std::io::Cursor;
 
@@ -507,15 +508,15 @@ mod tests {
     }
 
     #[test]
-    fn spake2_client_and_server_derive_the_same_key() {
-        let password = b"123456adb-label-exported-key-material";
-        let client = AospSpake2::client(password).unwrap();
-        let server = AospSpake2::server(password).unwrap();
+    fn spake2_uses_qr_password_without_tls_exporter() {
+        let password = "Ab3Cd5Ef7Gh9";
+        let client = spake2_from_qr_password(password).unwrap();
+        let server = AospSpake2::server(password.as_bytes()).unwrap();
         let client_key = client.process_peer_message(server.message()).unwrap();
         let server_key = server.process_peer_message(client.message()).unwrap();
         assert_eq!(client_key, server_key);
 
-        let wrong_password_server = AospSpake2::server(b"wrong-password").unwrap();
+        let wrong_password_server = AospSpake2::server(b"Ab3Cd5Ef7Gh9adb-label").unwrap();
         let wrong_key = wrong_password_server
             .process_peer_message(client.message())
             .unwrap();

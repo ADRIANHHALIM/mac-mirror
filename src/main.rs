@@ -33,6 +33,7 @@ struct MacMirrorApp {
     paired_device_id: Option<String>,
     connect_endpoint: Option<discovery::DeviceEndpoint>,
     paired_ip: Option<std::net::IpAddr>,
+    pairing_error: Option<(std::net::IpAddr, String)>,
     connection_in_progress: bool,
     video_dimensions: Option<(u32, u32)>,
     proxy: EventLoopProxy<AppEvent>,
@@ -64,6 +65,7 @@ impl MacMirrorApp {
             paired_device_id: None,
             connect_endpoint: None,
             paired_ip: None,
+            pairing_error: None,
             connection_in_progress: false,
             video_dimensions: None,
             proxy,
@@ -314,6 +316,7 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 if self.pairing_in_progress || self.paired_device_id.is_some() {
                     return;
                 }
+                self.pairing_error = None;
                 self.pairing_in_progress = true;
                 self.set_status(format!("Pairing {}:{}", endpoint.ip, endpoint.port));
                 let password = self.session.password.clone();
@@ -342,6 +345,14 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 if self.paired_device_id.is_some() && self.paired_ip == Some(endpoint.ip) {
                     self.begin_connection(endpoint);
                 } else {
+                    if let Some((failed_ip, reason)) = &self.pairing_error {
+                        if *failed_ip == endpoint.ip {
+                            self.set_status(format!(
+                                "Pairing failed · {reason} · scan QR to retry"
+                            ));
+                            return;
+                        }
+                    }
                     self.set_status(format!("Device found · {} · scan to pair", endpoint.ip));
                 }
             }
@@ -350,6 +361,7 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
                 device_id,
             } => {
                 self.pairing_in_progress = false;
+                self.pairing_error = None;
                 self.paired_device_id = Some(device_id);
                 self.paired_ip = Some(endpoint.ip);
                 if let Some(connect) = self
@@ -367,6 +379,7 @@ impl ApplicationHandler<AppEvent> for MacMirrorApp {
             }
             AppEvent::PairingFailed { endpoint, reason } => {
                 self.pairing_in_progress = false;
+                self.pairing_error = Some((endpoint.ip, reason.clone()));
                 self.set_status(format!("Pairing failed for {}: {reason}", endpoint.ip));
             }
             AppEvent::FirstVideoFrame { width, height } => {
